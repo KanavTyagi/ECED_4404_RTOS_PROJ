@@ -15,13 +15,13 @@
 #include "espnow_link.h"
 
 /* Uncomment ONLY if not using platformio.ini build_flags */
-#ifndef BUILD_NODE_A
-#define BUILD_NODE_A
-#endif // BUILD_NODE_A
+// #ifndef BUILD_NODE_A
+// #define BUILD_NODE_A
+//#endif // BUILD_NODE_A
 
-// #ifndef BUILD_NODE_B
-// #define BUILD_NODE_B
-// #endif // BUILD_NODE_B
+#ifndef BUILD_NODE_B
+#define BUILD_NODE_B
+#endif // BUILD_NODE_B
 
 #if !defined(BUILD_NODE_A) && !defined(BUILD_NODE_B)
     #error "You must define either BUILD_NODE_A or BUILD_NODE_B!"
@@ -92,27 +92,28 @@ static void vTaskControllerTx(void *pvParameters) {
 #endif /* BUILD_NODE_A */
 
 /* ============================================================================
- * NODE B: CRANE CONTROLLER (ESP-NOW RX + 50 Hz Servo Control)
+ * NODE B: CRANE CONTROLLER (ESP-NOW RX + 360-Degree Continuous Servo Control)
  * ============================================================================ */
 #ifdef BUILD_NODE_B
 
 static const char *TAG = "NODE_B_RX";
 
-#define PIN_SERVO_PWM   GPIO_NUM_18
-#define SERVO_MIN_US    500           /* 0 degrees */
-#define SERVO_MAX_US    2400          /* 180 degrees */
-#define SERVO_STEP_DEG  0.4f          /* 0.4 deg per 20 ms = 20 deg/s */
+#define PIN_SERVO_PWM       GPIO_NUM_18
+
+/* 360-Degree Continuous Servo Pulse Widths (in microseconds at 50 Hz) */
+#define SERVO_PULSE_STOP_US  1500   /* Neutral stop (adjust by +/- 10-20 us if it creeps) */
+#define SERVO_PULSE_CCW_US   1350   /* Spin Left / CCW (decrease toward 1000 us for faster) */
+#define SERVO_PULSE_CW_US    1650   /* Spin Right / CW (increase toward 2000 us for faster) */
 
 static QueueHandle_t     s_rx_queue   = NULL;
 static SemaphoreHandle_t s_cmd_mutex  = NULL;
 static uint8_t           s_active_cmd = CMD_STOP;
 
-/* Convert angle (0.0 to 180.0 deg) to 16-bit LEDC duty cycle at 50 Hz */
-static uint32_t angle_to_duty(float angle_deg) {
-    if (angle_deg < 0.0f)   angle_deg = 0.0f;
-    if (angle_deg > 180.0f) angle_deg = 180.0f;
-    float pulse_us = SERVO_MIN_US + (angle_deg / 180.0f) * (SERVO_MAX_US - SERVO_MIN_US);
-    return (uint32_t)((pulse_us / 20000.0f) * 65535.0f);
+/* Convert pulse width in microseconds (1000 to 2000 us) to 16-bit LEDC duty at 50 Hz */
+static uint32_t pulse_us_to_duty(uint32_t pulse_us) {
+    if (pulse_us < 500)  pulse_us = 500;
+    if (pulse_us > 2500) pulse_us = 2500;
+    return (uint32_t)(((float)pulse_us / 20000.0f) * 65535.0f);
 }
 
 static void init_servo_pwm(void) {
@@ -131,7 +132,7 @@ static void init_servo_pwm(void) {
         .channel    = LEDC_CHANNEL_0,
         .intr_type  = LEDC_INTR_DISABLE,
         .timer_sel  = LEDC_TIMER_0,
-        .duty       = angle_to_duty(90.0f), /* Start at center (90 deg) */
+        .duty       = pulse_us_to_duty(SERVO_PULSE_STOP_US), /* Boot stopped */
         .hpoint     = 0
     };
     ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
@@ -146,7 +147,6 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     CraneMsg_t rx_pkt;
     memcpy(&rx_pkt, data, sizeof(CraneMsg_t));
 
-    /* Overwrite length-1 mailbox so servo always gets the newest button state */
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     xQueueOverwriteFromISR(s_rx_queue, &rx_pkt, &xHigherPriorityTaskWoken);
     if (xHigherPriorityTaskWoken == pdTRUE) {
@@ -171,15 +171,14 @@ static void vTaskReceiver(void *pvParameters) {
     }
 }
 
-/* Task 2: Moves servo smoothly at 50 Hz; stops at 0 deg and 180 deg limits */
-/* Task 2: Moves servo smoothly at 50 Hz; stops at 0 deg and 180 deg limits */
+/* Task 2: Drives 360-degree continuous servo while button is held */
 static void vTaskServoControl(void *pvParameters) {
     (void)pvParameters;
     const TickType_t xPeriod = pdMS_TO_TICKS(20); /* 50 Hz (20 ms) */
 
-    float current_angle = 90.0f;
-    float last_applied_angle = -1.0f; /* Force initial 90.0 deg PWM write on boot */
-    uint8_t cmd = CMD_STOP;
+    uint8_t  cmd = CMD_STOP;
+    uint32_t target_pulse_us = SERVO_PULSE_STOP_US;
+    uint32_t last_applied_pulse_us = 0; /* Force initial stop write on boot */
     uint32_t log_div = 0;
 
     for (;;) {
@@ -189,29 +188,24 @@ static void vTaskServoControl(void *pvParameters) {
         }
 
         if (cmd == CMD_SERVO_LEFT) {
-            if (current_angle > 0.0f) {
-                current_angle -= SERVO_STEP_DEG;
-                if (current_angle < 0.0f) current_angle = 0.0f;
-            }
+            target_pulse_us = SERVO_PULSE_CCW_US;
         } else if (cmd == CMD_SERVO_RIGHT) {
-            if (current_angle < 180.0f) {
-                current_angle += SERVO_STEP_DEG;
-                if (current_angle > 180.0f) current_angle = 180.0f;
-            }
+            target_pulse_us = SERVO_PULSE_CW_US;
+        } else {
+            target_pulse_us = SERVO_PULSE_STOP_US;
         }
 
-        /* Only touch LEDC hardware registers when the servo angle actually changes */
-        if (current_angle != last_applied_angle) {
-            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, angle_to_duty(current_angle));
+        /* Only update LEDC hardware registers when pulse width changes */
+        if (target_pulse_us != last_applied_pulse_us) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, pulse_us_to_duty(target_pulse_us));
             ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
-            last_applied_angle = current_angle;
+            last_applied_pulse_us = target_pulse_us;
         }
 
         if (++log_div % 25 == 0) {
-            ESP_LOGI(TAG, "Cmd:%u | Servo Angle: %.1f deg", cmd, current_angle);
+            ESP_LOGI(TAG, "Cmd:%u | 360 Servo Pulse: %lu us", cmd, (unsigned long)target_pulse_us);
         }
 
-        /* Guaranteed 20 ms yield so IDLE1 always runs and feeds task_wdt */
         vTaskDelay(xPeriod);
     }
 }
