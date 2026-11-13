@@ -17,7 +17,7 @@
 /* Uncomment ONLY if not using platformio.ini build_flags */
 // #ifndef BUILD_NODE_A
 // #define BUILD_NODE_A
-//#endif // BUILD_NODE_A
+// #endif // BUILD_NODE_A
 
 #ifndef BUILD_NODE_B
 #define BUILD_NODE_B
@@ -27,17 +27,18 @@
     #error "You must define either BUILD_NODE_A or BUILD_NODE_B!"
 #endif
 
-
 /* ============================================================================
- * NODE A: HANDHELD CONTROLLER (2 Buttons -> ESP-NOW at 20 Hz)
+ * NODE A: HANDHELD CONTROLLER (4 D-Pad Buttons -> ESP-NOW at 20 Hz)
  * ============================================================================ */
 #ifdef BUILD_NODE_A
 
 static const char *TAG = "NODE_A_TX";
 static const uint8_t s_peer_mac[6] = NODE_B_MAC_ADDR;
 
-#define PIN_BTN_LEFT    GPIO_NUM_27   /* Active-low button: Move Left (CCW) */
-#define PIN_BTN_RIGHT   GPIO_NUM_26   /* Active-low button: Move Right (CW) */
+#define PIN_BTN_UP      GPIO_NUM_13   /* Active-low: 360-MG90S Up    */
+#define PIN_BTN_DOWN    GPIO_NUM_14   /* Active-low: 360-MG90S Down  */
+#define PIN_BTN_LEFT    GPIO_NUM_27   /* Active-low: 180-MG90S Left  */
+#define PIN_BTN_RIGHT   GPIO_NUM_26   /* Active-low: 180-MG90S Right */
 
 static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
     (void)tx_info;
@@ -46,7 +47,10 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
 
 static void init_buttons(void) {
     gpio_config_t btn_cfg = {
-        .pin_bit_mask = (1ULL << PIN_BTN_LEFT) | (1ULL << PIN_BTN_RIGHT),
+        .pin_bit_mask = (1ULL << PIN_BTN_UP)   |
+                        (1ULL << PIN_BTN_DOWN) |
+                        (1ULL << PIN_BTN_LEFT) |
+                        (1ULL << PIN_BTN_RIGHT),
         .mode         = GPIO_MODE_INPUT,
         .pull_up_en   = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -57,66 +61,75 @@ static void init_buttons(void) {
 
 static void vTaskControllerTx(void *pvParameters) {
     (void)pvParameters;
-    TickType_t xLastWakeTime = xTaskGetTickCount();
     const TickType_t xPeriod = pdMS_TO_TICKS(50); /* 20 Hz (50 ms) */
 
     CraneMsg_t msg = {0};
     uint32_t seq = 0;
 
     for (;;) {
-        bool left_pressed  = (gpio_get_level(PIN_BTN_LEFT)  == 0);
-        bool right_pressed = (gpio_get_level(PIN_BTN_RIGHT) == 0);
+        uint8_t mask = 0;
 
-        /* Determine command (if both pressed simultaneously, stop safely) */
-        if (left_pressed && !right_pressed) {
-            msg.cmd = CMD_SERVO_LEFT;
-        } else if (right_pressed && !left_pressed) {
-            msg.cmd = CMD_SERVO_RIGHT;
-        } else {
-            msg.cmd = CMD_STOP;
-        }
+        if (gpio_get_level(PIN_BTN_UP)    == 0) mask |= BTN_UP_MASK;
+        if (gpio_get_level(PIN_BTN_DOWN)  == 0) mask |= BTN_DOWN_MASK;
+        if (gpio_get_level(PIN_BTN_LEFT)  == 0) mask |= BTN_LEFT_MASK;
+        if (gpio_get_level(PIN_BTN_RIGHT) == 0) mask |= BTN_RIGHT_MASK;
 
-        msg.seq_num = ++seq;
+        msg.button_mask = mask;
+        msg.seq_num     = ++seq;
+
         esp_now_send(s_peer_mac, (const uint8_t *)&msg, sizeof(msg));
 
-        /* Print status once per second (every 20 packets) */
         if (seq % 20 == 0) {
-            ESP_LOGI(TAG, "Seq:%lu | Cmd:%u (0=Stop, 1=Left, 2=Right)",
-                     (unsigned long)msg.seq_num, msg.cmd);
+            ESP_LOGI(TAG, "Seq:%lu | Mask:0x%02X (U:%d D:%d L:%d R:%d)",
+                     (unsigned long)msg.seq_num, mask,
+                     (mask & BTN_UP_MASK) ? 1 : 0,
+                     (mask & BTN_DOWN_MASK) ? 1 : 0,
+                     (mask & BTN_LEFT_MASK) ? 1 : 0,
+                     (mask & BTN_RIGHT_MASK) ? 1 : 0);
         }
 
-        vTaskDelayUntil(&xLastWakeTime, xPeriod);
+        vTaskDelay(xPeriod);
     }
 }
 
 #endif /* BUILD_NODE_A */
 
 /* ============================================================================
- * NODE B: CRANE CONTROLLER (ESP-NOW RX + 360-Degree Continuous Servo Control)
+ * NODE B: CRANE CONTROLLER (ESP-NOW RX + Dual MG90S Servo PWM Control)
  * ============================================================================ */
 #ifdef BUILD_NODE_B
 
 static const char *TAG = "NODE_B_RX";
 
-#define PIN_SERVO_PWM       GPIO_NUM_18
+/* Servo 1 (Left/Right): 180-Degree Positional MG90S on GPIO 18 */
+#define PIN_SERVO_180_PWM       GPIO_NUM_18
+#define SERVO_180_MIN_US        500     /* 0 degrees */
+#define SERVO_180_MAX_US        2400    /* 180 degrees */
+#define SERVO_180_STEP_DEG      0.4f    /* 0.4 deg per 20 ms = 20 deg/s */
 
-/* 360-Degree Continuous Servo Pulse Widths (in microseconds at 50 Hz) */
-#define SERVO_PULSE_STOP_US  1500   /* Neutral stop (adjust by +/- 10-20 us if it creeps) */
-#define SERVO_PULSE_CCW_US   1350   /* Spin Left / CCW (decrease toward 1000 us for faster) */
-#define SERVO_PULSE_CW_US    1650   /* Spin Right / CW (increase toward 2000 us for faster) */
+/* Servo 2 (Up/Down): 360-Degree Continuous MG90S on GPIO 19 */
+#define PIN_SERVO_360_PWM       GPIO_NUM_19
+#define SERVO_360_STOP_US       1500    /* Neutral stop (adjust +/-10 if it creeps) */
+#define SERVO_360_UP_US         1650    /* Spin Up (swap with DOWN_US if inverted) */
+#define SERVO_360_DOWN_US       1350    /* Spin Down */
 
-static QueueHandle_t     s_rx_queue   = NULL;
-static SemaphoreHandle_t s_cmd_mutex  = NULL;
-static uint8_t           s_active_cmd = CMD_STOP;
+static QueueHandle_t     s_rx_queue    = NULL;
+static SemaphoreHandle_t s_cmd_mutex   = NULL;
+static uint8_t           s_active_mask = 0;
 
-/* Convert pulse width in microseconds (1000 to 2000 us) to 16-bit LEDC duty at 50 Hz */
-static uint32_t pulse_us_to_duty(uint32_t pulse_us) {
-    if (pulse_us < 500)  pulse_us = 500;
-    if (pulse_us > 2500) pulse_us = 2500;
-    return (uint32_t)(((float)pulse_us / 20000.0f) * 65535.0f);
+static uint32_t pulse_us_to_duty(float pulse_us) {
+    if (pulse_us < 500.0f)  pulse_us = 500.0f;
+    if (pulse_us > 2500.0f) pulse_us = 2500.0f;
+    return (uint32_t)((pulse_us / 20000.0f) * 65535.0f);
 }
 
-static void init_servo_pwm(void) {
+static float angle_to_pulse_us(float angle_deg) {
+    if (angle_deg < 0.0f)   angle_deg = 0.0f;
+    if (angle_deg > 180.0f) angle_deg = 180.0f;
+    return SERVO_180_MIN_US + (angle_deg / 180.0f) * (SERVO_180_MAX_US - SERVO_180_MIN_US);
+}
+
+static void init_servos_pwm(void) {
     ledc_timer_config_t timer_conf = {
         .speed_mode      = LEDC_LOW_SPEED_MODE,
         .duty_resolution = LEDC_TIMER_16_BIT,
@@ -126,16 +139,29 @@ static void init_servo_pwm(void) {
     };
     ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
 
-    ledc_channel_config_t ch_conf = {
-        .gpio_num   = PIN_SERVO_PWM,
+    /* Channel 0: 180-deg Pivot MG90S (boots at 90 deg) */
+    ledc_channel_config_t ch0_conf = {
+        .gpio_num   = PIN_SERVO_180_PWM,
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .channel    = LEDC_CHANNEL_0,
         .intr_type  = LEDC_INTR_DISABLE,
         .timer_sel  = LEDC_TIMER_0,
-        .duty       = pulse_us_to_duty(SERVO_PULSE_STOP_US), /* Boot stopped */
+        .duty       = pulse_us_to_duty(angle_to_pulse_us(90.0f)),
         .hpoint     = 0
     };
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
+    ESP_ERROR_CHECK(ledc_channel_config(&ch0_conf));
+
+    /* Channel 1: 360-deg Lift MG90S (boots stopped at 1500 us) */
+    ledc_channel_config_t ch1_conf = {
+        .gpio_num   = PIN_SERVO_360_PWM,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = LEDC_CHANNEL_1,
+        .intr_type  = LEDC_INTR_DISABLE,
+        .timer_sel  = LEDC_TIMER_0,
+        .duty       = pulse_us_to_duty((float)SERVO_360_STOP_US),
+        .hpoint     = 0
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&ch1_conf));
 }
 
 static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len) {
@@ -154,7 +180,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     }
 }
 
-/* Task 1: Receives packets from queue and updates shared command under mutex */
+/* Task 1 (Core 0): Receives button bitmasks and updates shared state under mutex */
 static void vTaskReceiver(void *pvParameters) {
     (void)pvParameters;
     CraneMsg_t incoming;
@@ -164,46 +190,77 @@ static void vTaskReceiver(void *pvParameters) {
             link_set_led(true);
 
             if (xSemaphoreTake(s_cmd_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-                s_active_cmd = incoming.cmd;
+                s_active_mask = incoming.button_mask;
                 xSemaphoreGive(s_cmd_mutex);
             }
         }
     }
 }
 
-/* Task 2: Drives 360-degree continuous servo while button is held */
+/* Task 2 (Core 1): Drives 180-deg (Left/Right) and 360-deg (Up/Down) servos at 50 Hz */
 static void vTaskServoControl(void *pvParameters) {
     (void)pvParameters;
     const TickType_t xPeriod = pdMS_TO_TICKS(20); /* 50 Hz (20 ms) */
 
-    uint8_t  cmd = CMD_STOP;
-    uint32_t target_pulse_us = SERVO_PULSE_STOP_US;
-    uint32_t last_applied_pulse_us = 0; /* Force initial stop write on boot */
+    float    current_angle_180 = 90.0f;
+    float    last_angle_180    = -1.0f;
+    uint32_t target_pulse_360  = SERVO_360_STOP_US;
+    uint32_t last_pulse_360    = 0;
+
+    uint8_t  mask    = 0;
     uint32_t log_div = 0;
 
     for (;;) {
         if (xSemaphoreTake(s_cmd_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-            cmd = s_active_cmd;
+            mask = s_active_mask;
             xSemaphoreGive(s_cmd_mutex);
         }
 
-        if (cmd == CMD_SERVO_LEFT) {
-            target_pulse_us = SERVO_PULSE_CCW_US;
-        } else if (cmd == CMD_SERVO_RIGHT) {
-            target_pulse_us = SERVO_PULSE_CW_US;
-        } else {
-            target_pulse_us = SERVO_PULSE_STOP_US;
+        /* 1. Left / Right -> 180-deg MG90S (if both pressed, hold position safely) */
+        bool left  = (mask & BTN_LEFT_MASK)  != 0;
+        bool right = (mask & BTN_RIGHT_MASK) != 0;
+
+        if (left && !right) {
+            if (current_angle_180 > 0.0f) {
+                current_angle_180 -= SERVO_180_STEP_DEG;
+                if (current_angle_180 < 0.0f) current_angle_180 = 0.0f;
+            }
+        } else if (right && !left) {
+            if (current_angle_180 < 180.0f) {
+                current_angle_180 += SERVO_180_STEP_DEG;
+                if (current_angle_180 > 180.0f) current_angle_180 = 180.0f;
+            }
         }
 
-        /* Only update LEDC hardware registers when pulse width changes */
-        if (target_pulse_us != last_applied_pulse_us) {
-            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, pulse_us_to_duty(target_pulse_us));
+        if (current_angle_180 != last_angle_180) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0,
+                          pulse_us_to_duty(angle_to_pulse_us(current_angle_180)));
             ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
-            last_applied_pulse_us = target_pulse_us;
+            last_angle_180 = current_angle_180;
+        }
+
+        /* 2. Up / Down -> 360-deg MG90S (if both pressed, stop safely) */
+        bool up   = (mask & BTN_UP_MASK)   != 0;
+        bool down = (mask & BTN_DOWN_MASK) != 0;
+
+        if (up && !down) {
+            target_pulse_360 = SERVO_360_UP_US;
+        } else if (down && !up) {
+            target_pulse_360 = SERVO_360_DOWN_US;
+        } else {
+            target_pulse_360 = SERVO_360_STOP_US;
+        }
+
+        if (target_pulse_360 != last_pulse_360) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1,
+                          pulse_us_to_duty((float)target_pulse_360));
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+            last_pulse_360 = target_pulse_360;
         }
 
         if (++log_div % 25 == 0) {
-            ESP_LOGI(TAG, "Cmd:%u | 360 Servo Pulse: %lu us", cmd, (unsigned long)target_pulse_us);
+            ESP_LOGI(TAG, "Mask:0x%02X | 180-MG90S: %.1f deg | 360-MG90S: %lu us",
+                     mask, current_angle_180, (unsigned long)target_pulse_360);
         }
 
         vTaskDelay(xPeriod);
@@ -222,7 +279,7 @@ void app_main(void) {
     init_buttons();
     link_init_espnow(on_data_sent, NULL);
     link_add_peer(s_peer_mac);
-    xTaskCreate(vTaskControllerTx, "CtrlTxTask", 3072, NULL, 2, NULL);
+    xTaskCreatePinnedToCore(vTaskControllerTx, "CtrlTxTask", 3072, NULL, 2, NULL, 1);
 #endif
 
 #ifdef BUILD_NODE_B
@@ -233,10 +290,9 @@ void app_main(void) {
         vTaskSuspend(NULL);
     }
 
-    init_servo_pwm();
+    init_servos_pwm();
     link_init_espnow(NULL, on_data_recv);
 
-    /* Core 0: Wireless RX handoff | Core 1: Deterministic Servo PWM control */
     xTaskCreatePinnedToCore(vTaskReceiver,     "RxTask",    3072, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(vTaskServoControl, "ServoTask", 3072, NULL, 2, NULL, 1);
 #endif
