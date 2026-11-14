@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "limit_switches.h"
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -19,12 +20,13 @@
 // #define BUILD_NODE_A
 // #endif // BUILD_NODE_A
 
-#ifndef BUILD_NODE_B
-#define BUILD_NODE_B
-#endif // BUILD_NODE_B
-
+/* Default to Node B unless a build flag explicitly selects Node A. */
 #if !defined(BUILD_NODE_A) && !defined(BUILD_NODE_B)
-    #error "You must define either BUILD_NODE_A or BUILD_NODE_B!"
+#define BUILD_NODE_B
+#endif
+
+#if defined(BUILD_NODE_A) && defined(BUILD_NODE_B)
+#error "Select only one build target: BUILD_NODE_A or BUILD_NODE_B"
 #endif
 
 /* ============================================================================
@@ -164,8 +166,13 @@ static void init_servos_pwm(void) {
     ESP_ERROR_CHECK(ledc_channel_config(&ch1_conf));
 }
 
-static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len) {
+static void on_data_recv(
+    const esp_now_recv_info_t *recv_info,
+    const uint8_t *data,
+    int len)
+{
     (void)recv_info;
+
     if (len != sizeof(CraneMsg_t)) {
         return;
     }
@@ -173,11 +180,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     CraneMsg_t rx_pkt;
     memcpy(&rx_pkt, data, sizeof(CraneMsg_t));
 
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    xQueueOverwriteFromISR(s_rx_queue, &rx_pkt, &xHigherPriorityTaskWoken);
-    if (xHigherPriorityTaskWoken == pdTRUE) {
-        portYIELD_FROM_ISR();
-    }
+    xQueueOverwrite(s_rx_queue, &rx_pkt);
 }
 
 /* Task 1 (Core 0): Receives button bitmasks and updates shared state under mutex */
@@ -216,26 +219,39 @@ static void vTaskServoControl(void *pvParameters) {
             xSemaphoreGive(s_cmd_mutex);
         }
 
+        /* Limit state is protected internally by limit_switches.c. */
+        uint8_t limits = limits_get_mask();
+
         /* 1. Left / Right -> 180-deg MG90S (if both pressed, hold position safely) */
         bool left  = (mask & BTN_LEFT_MASK)  != 0;
         bool right = (mask & BTN_RIGHT_MASK) != 0;
 
-        if (left && !right) {
+        if (left && !right && !(limits & LIMIT_LEFT)) {
+
             if (current_angle_180 > 0.0f) {
                 current_angle_180 -= SERVO_180_STEP_DEG;
-                if (current_angle_180 < 0.0f) current_angle_180 = 0.0f;
+
+                if (current_angle_180 < 0.0f)
+                    current_angle_180 = 0.0f;
             }
-        } else if (right && !left) {
+
+        } else if (right && !left && !(limits & LIMIT_RIGHT)) {
+
             if (current_angle_180 < 180.0f) {
                 current_angle_180 += SERVO_180_STEP_DEG;
-                if (current_angle_180 > 180.0f) current_angle_180 = 180.0f;
+
+                if (current_angle_180 > 180.0f)
+                    current_angle_180 = 180.0f;
             }
         }
 
+        /* Apply updated 180-degree position to servo channel 0. */
         if (current_angle_180 != last_angle_180) {
-            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0,
-                          pulse_us_to_duty(angle_to_pulse_us(current_angle_180)));
-            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+            ESP_ERROR_CHECK(ledc_set_duty(
+                LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0,
+                pulse_us_to_duty(angle_to_pulse_us(current_angle_180))));
+            ESP_ERROR_CHECK(ledc_update_duty(
+                LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
             last_angle_180 = current_angle_180;
         }
 
@@ -243,14 +259,18 @@ static void vTaskServoControl(void *pvParameters) {
         bool up   = (mask & BTN_UP_MASK)   != 0;
         bool down = (mask & BTN_DOWN_MASK) != 0;
 
-        if (up && !down) {
+        if (up && !down && !(limits & LIMIT_UP)) {
+
             target_pulse_360 = SERVO_360_UP_US;
-        } else if (down && !up) {
+
+        } else if (down && !up && !(limits & LIMIT_DOWN)) {
+
             target_pulse_360 = SERVO_360_DOWN_US;
+
         } else {
+
             target_pulse_360 = SERVO_360_STOP_US;
         }
-
         if (target_pulse_360 != last_pulse_360) {
             ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1,
                           pulse_us_to_duty((float)target_pulse_360));
@@ -283,17 +303,45 @@ void app_main(void) {
 #endif
 
 #ifdef BUILD_NODE_B
+
     s_rx_queue  = xQueueCreate(1, sizeof(CraneMsg_t));
     s_cmd_mutex = xSemaphoreCreateMutex();
+
     if (s_rx_queue == NULL || s_cmd_mutex == NULL) {
         ESP_LOGE(TAG, "RTOS primitive creation failed!");
         vTaskSuspend(NULL);
     }
 
+    /* Initialize all six limit switches */
+    limits_init();
+
+    /* Initialize both servo motors */
     init_servos_pwm();
+
+    /* Initialize wireless communication */
     link_init_espnow(NULL, on_data_recv);
 
-    xTaskCreatePinnedToCore(vTaskReceiver,     "RxTask",    3072, NULL, 3, NULL, 0);
-    xTaskCreatePinnedToCore(vTaskServoControl, "ServoTask", 3072, NULL, 2, NULL, 1);
-#endif
+    /* Task 1: ESP-NOW receiver */
+    xTaskCreatePinnedToCore(
+        vTaskReceiver,
+        "RxTask",
+        3072,
+        NULL,
+        3,
+        NULL,
+        0
+    );
+
+    /* Task 2: Servo control */
+    xTaskCreatePinnedToCore(
+        vTaskServoControl,
+        "ServoTask",
+        3072,
+        NULL,
+        2,
+        NULL,
+        1
+    );
+
+#endif /* BUILD_NODE_B */
 }
