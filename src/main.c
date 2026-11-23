@@ -13,18 +13,25 @@
 
 #include "msg.h"
 #include "espnow_link.h"
+#include "motor_l298n.h"
 
 /* Uncomment ONLY if not using platformio.ini build_flags */
 // #ifndef BUILD_NODE_A
 // #define BUILD_NODE_A
 // #endif // BUILD_NODE_A
 
-#ifndef BUILD_NODE_B
-#define BUILD_NODE_B
-#endif // BUILD_NODE_B
+/* Uncomment to build the standalone L298N drive-motor test (no ESP-NOW, no servos).
+ * Or use the [env:drive_test] environment in platformio.ini. */
+#ifndef BUILD_DRIVE_TEST
+#define BUILD_DRIVE_TEST
+#endif // BUILD_DRIVE_TEST
 
-#if !defined(BUILD_NODE_A) && !defined(BUILD_NODE_B)
-    #error "You must define either BUILD_NODE_A or BUILD_NODE_B!"
+#if !defined(BUILD_NODE_A) && !defined(BUILD_DRIVE_TEST) && !defined(BUILD_NODE_B)
+#define BUILD_NODE_B
+#endif
+
+#if (defined(BUILD_NODE_A) + defined(BUILD_NODE_B) + defined(BUILD_DRIVE_TEST)) != 1
+    #error "Define exactly one of BUILD_NODE_A, BUILD_NODE_B or BUILD_DRIVE_TEST!"
 #endif
 
 /* ============================================================================
@@ -270,6 +277,78 @@ static void vTaskServoControl(void *pvParameters) {
 #endif /* BUILD_NODE_B */
 
 /* ============================================================================
+ * DRIVE TEST: STANDALONE L298N MOTOR CHECK (motors only, nothing else wired)
+ * Cycles: forward -> reverse -> spin left -> spin right -> brake, forever.
+ * Speed is ramped to avoid current spikes that can brown-out the ESP32.
+ * ============================================================================ */
+#ifdef BUILD_DRIVE_TEST
+
+static const char *TAG = "DRIVE_TEST";
+
+#define DRIVE_TEST_SPEED_PCT    70      /* Cruise speed for each step */
+#define DRIVE_RAMP_STEP_PCT     5       /* % change per ramp tick */
+#define DRIVE_RAMP_TICK_MS      40      /* 5% / 40 ms -> 0..70% in ~0.56 s */
+#define DRIVE_HOLD_MS           2000    /* Time held at cruise speed */
+#define DRIVE_PAUSE_MS          1000    /* Stopped time between steps */
+
+typedef struct {
+    const char *name;
+    int         left;   /* -1, 0, +1 direction multiplier */
+    int         right;
+} drive_step_t;
+
+static const drive_step_t s_steps[] = {
+    { "FORWARD",    +1, +1 },
+    { "REVERSE",    -1, -1 },
+    { "SPIN LEFT",  -1, +1 },
+    { "SPIN RIGHT", +1, -1 },
+};
+
+static void ramp_to(int left_dir, int right_dir, int from_pct, int to_pct) {
+    int step = (to_pct > from_pct) ? DRIVE_RAMP_STEP_PCT : -DRIVE_RAMP_STEP_PCT;
+    for (int s = from_pct; (step > 0) ? (s < to_pct) : (s > to_pct); s += step) {
+        motor_drive(left_dir * s, right_dir * s);
+        vTaskDelay(pdMS_TO_TICKS(DRIVE_RAMP_TICK_MS));
+    }
+    motor_drive(left_dir * to_pct, right_dir * to_pct);
+}
+
+static void vTaskDriveTest(void *pvParameters) {
+    (void)pvParameters;
+
+    ESP_LOGI(TAG, "Starting in 3 s - lift the wheels off the ground!");
+    vTaskDelay(pdMS_TO_TICKS(3000));
+
+    for (;;) {
+        for (size_t i = 0; i < sizeof(s_steps) / sizeof(s_steps[0]); i++) {
+            const drive_step_t *st = &s_steps[i];
+            ESP_LOGI(TAG, "%-10s  L:%+d%%  R:%+d%%", st->name,
+                     st->left * DRIVE_TEST_SPEED_PCT, st->right * DRIVE_TEST_SPEED_PCT);
+
+            link_set_led(true);
+            ramp_to(st->left, st->right, 0, DRIVE_TEST_SPEED_PCT);
+            vTaskDelay(pdMS_TO_TICKS(DRIVE_HOLD_MS));
+            ramp_to(st->left, st->right, DRIVE_TEST_SPEED_PCT, 0);
+            link_set_led(false);
+
+            vTaskDelay(pdMS_TO_TICKS(DRIVE_PAUSE_MS));
+        }
+
+        ESP_LOGI(TAG, "BRAKE test (forward then hard stop)");
+        ramp_to(+1, +1, 0, DRIVE_TEST_SPEED_PCT);
+        vTaskDelay(pdMS_TO_TICKS(DRIVE_HOLD_MS));
+        motor_brake_all();
+        vTaskDelay(pdMS_TO_TICKS(500));
+        motor_coast_all();
+
+        ESP_LOGI(TAG, "Cycle complete, repeating in 3 s");
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+}
+
+#endif /* BUILD_DRIVE_TEST */
+
+/* ============================================================================
  * MAIN ENTRY POINT
  * ============================================================================ */
 void app_main(void) {
@@ -295,5 +374,10 @@ void app_main(void) {
 
     xTaskCreatePinnedToCore(vTaskReceiver,     "RxTask",    3072, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(vTaskServoControl, "ServoTask", 3072, NULL, 2, NULL, 1);
+#endif
+
+#ifdef BUILD_DRIVE_TEST
+    motor_init();
+    xTaskCreatePinnedToCore(vTaskDriveTest, "DriveTest", 3072, NULL, 2, NULL, 1);
 #endif
 }
