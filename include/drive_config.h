@@ -17,7 +17,7 @@ typedef enum {
 } drive_cmd_t;
 
 /* Fixed speeds (percent of full PWM) for each command */
-#define DRIVE_SPEED_PCT         70      /* Forward / reverse */
+#define DRIVE_SPEED_PCT         60      /* Forward / reverse */
 #define DRIVE_TURN_SPEED_PCT    60      /* Spin left / right in place */
 
 /* ----------------------------------------------------------------------------

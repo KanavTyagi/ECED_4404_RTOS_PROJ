@@ -286,7 +286,7 @@ static const char *TAG = "NODE_B_RX";
 /* Drive motors: stop if no packet arrives for this long (controller off / out of range) */
 #define DRIVE_FAILSAFE_MS       300
 /* Max speed change per 20 ms tick, so the motors don't jump to full power
- * instantly and brown out the ESP32 (0 -> 70% takes ~140 ms) */
+ * instantly and brown out the ESP32 (0 -> 60% takes ~120 ms) */
 #define DRIVE_SLEW_PCT_PER_TICK 10
 
 static QueueHandle_t     s_rx_queue    = NULL;
@@ -867,9 +867,9 @@ static void vTaskServoControl(void *pvParameters) {
 
 static const char *TAG = "DRIVE_TEST";
 
-#define DRIVE_TEST_SPEED_PCT    70      /* Cruise speed for each step */
+#define DRIVE_TEST_SPEED_PCT    60      /* Cruise speed for each step */
 #define DRIVE_RAMP_STEP_PCT     5       /* % change per ramp tick */
-#define DRIVE_RAMP_TICK_MS      40      /* 5% / 40 ms -> 0..70% in ~0.56 s */
+#define DRIVE_RAMP_TICK_MS      40      /* 5% / 40 ms -> 0..60% in ~0.48 s */
 #define DRIVE_HOLD_MS           2000    /* Time held at cruise speed */
 #define DRIVE_PAUSE_MS          1000    /* Stopped time between steps */
 
