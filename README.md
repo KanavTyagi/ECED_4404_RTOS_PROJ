@@ -29,3 +29,8 @@ This repository contains the embedded firmware for a wirelessly teleoperated **M
     ├── CMakeLists.txt      # Component registration for main.c and espnow_link.c
     ├── espnow_link.c       # Reusable hardware & ESP-NOW initialization module
     └── main.c              # Conditional compilation (#ifdef BUILD_NODE_A / BUILD_NODE_B) & RTOS tasks
+---
+
+## Wiring
+
+See **[PINOUT.md](PINOUT.md)** for the full pinout of both boards (controller joystick/buttons, crane L298N drive motors, servos and power).

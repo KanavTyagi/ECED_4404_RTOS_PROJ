@@ -19,8 +19,8 @@
 /* ============================================================================
  * BUILD SELECT - uncomment EXACTLY ONE, then upload to that board
  * ============================================================================ */
-#define BUILD_NODE_A        /* Handheld controller: joystick + buttons -> ESP-NOW */
-// #define BUILD_NODE_B           /* Crane: ESP-NOW -> servos + L298N drive motors      */
+// #define BUILD_NODE_A        /* Handheld controller: joystick + buttons -> ESP-NOW */
+#define BUILD_NODE_B           /* Crane: ESP-NOW -> servos + L298N drive motors      */
 // #define BUILD_DRIVE_TEST    /* Motors only, no ESP-NOW (wiring/direction check)   */
 
 #if (defined(BUILD_NODE_A) + defined(BUILD_NODE_B) + defined(BUILD_DRIVE_TEST)) != 1
@@ -50,7 +50,7 @@ static const uint8_t s_peer_mac[6] = NODE_B_MAC_ADDR;
 #define JOY_X_CHANNEL       ADC_CHANNEL_6   /* GPIO 34 <- VRx (left / right) */
 #define JOY_Y_CHANNEL       ADC_CHANNEL_7   /* GPIO 35 <- VRy (up / down)    */
 #define JOY_X_INVERT        0               /* Set 1 if LEFT/RIGHT come out swapped   */
-#define JOY_Y_INVERT        0               /* Set 1 if FORWARD/REVERSE come out swapped */
+#define JOY_Y_INVERT        1               /* 1 = this joystick reads "up" as low; flip if FORWARD/REVERSE swap */
 #define JOY_DEADZONE_PCT    35              /* Stick must move >35% to send a command */
 #define JOY_CAL_SAMPLES     32              /* Samples averaged for the centre at boot */
 
@@ -278,8 +278,8 @@ static const char *TAG = "NODE_B_RX";
 /* Servo 2 (Up/Down): 360-Degree Continuous MG90S on GPIO 19 */
 #define PIN_SERVO_360_PWM       GPIO_NUM_19
 #define SERVO_360_STOP_US       1500    /* Neutral stop (adjust +/-10 if it creeps) */
-#define SERVO_360_UP_US         1650    /* Spin Up (swap with DOWN_US if inverted) */
-#define SERVO_360_DOWN_US       1350    /* Spin Down */
+#define SERVO_360_UP_US         1350    /* Spin Up   (swapped: this servo/spool lifts with < 1500 us) */
+#define SERVO_360_DOWN_US       1650    /* Spin Down (swap with UP_US if inverted) */
 
 /* Drive motors: stop if no packet arrives for this long (controller off / out of range) */
 #define DRIVE_FAILSAFE_MS       300

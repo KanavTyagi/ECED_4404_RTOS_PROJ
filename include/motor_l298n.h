@@ -10,26 +10,28 @@
  *
  *   L298N pin   ESP32 GPIO     Function
  *   ---------   ----------     ---------------------------------
- *   ENA         GPIO 32        Left motor speed (PWM)
- *   IN1         GPIO 33        Left motor direction
+ *   ENA         GPIO 21        Left motor speed (PWM)
+ *   IN1         GPIO 22        Left motor direction
  *   IN2         GPIO 23        Left motor direction
- *   ENB         GPIO 25        Right motor speed (PWM)
- *   IN3         GPIO 26        Right motor direction
- *   IN4         GPIO 27        Right motor direction
+ *   ENB         GPIO 4         Right motor speed (PWM)
+ *   IN3         GPIO 16 (RX2)  Right motor direction
+ *   IN4         GPIO 17 (TX2)  Right motor direction
  *   GND         GND            MUST be shared with the ESP32 GND
  *
  *   OUT1/OUT2 -> Left motor,  OUT3/OUT4 -> Right motor
  *   +12V      -> Motor battery (+).  Do NOT power motors from the ESP32.
  *
- * Pins avoid strapping pins (0, 2, 5, 12, 15), the status LED (2) and the
- * servo pins (18, 19) so this can later be merged into Node B unchanged.
+ * Pins avoid strapping pins (0, 2, 5, 12, 15), the status LED (2), the
+ * servo pins (18, 19) and the crane limit switches (25, 26, 32, 33).
+ * All six pins are on the same header side as the servos (18, 19).
+ * GPIO 16/17 are free on ESP32-WROOM modules (NOT usable on WROVER: PSRAM).
  * ------------------------------------------------------------------------- */
-#define PIN_MOTOR_L_EN      GPIO_NUM_32
-#define PIN_MOTOR_L_IN1     GPIO_NUM_33
+#define PIN_MOTOR_L_EN      GPIO_NUM_21
+#define PIN_MOTOR_L_IN1     GPIO_NUM_22
 #define PIN_MOTOR_L_IN2     GPIO_NUM_23
-#define PIN_MOTOR_R_EN      GPIO_NUM_25
-#define PIN_MOTOR_R_IN3     GPIO_NUM_26
-#define PIN_MOTOR_R_IN4     GPIO_NUM_27
+#define PIN_MOTOR_R_EN      GPIO_NUM_4
+#define PIN_MOTOR_R_IN3     GPIO_NUM_16
+#define PIN_MOTOR_R_IN4     GPIO_NUM_17
 
 /* Flip to 1 if a motor spins backwards when commanded forward
  * (easier than swapping wires). */
