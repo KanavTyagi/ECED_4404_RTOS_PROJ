@@ -7,6 +7,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "limit_switches.h"
+#include "esp_err.h"
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -112,8 +113,8 @@ static const char *TAG = "NODE_B_RX";
 /* Servo 2 (Up/Down): 360-Degree Continuous MG90S on GPIO 19 */
 #define PIN_SERVO_360_PWM       GPIO_NUM_19
 #define SERVO_360_STOP_US       1500    /* Neutral stop (adjust +/-10 if it creeps) */
-#define SERVO_360_UP_US         1650    /* Spin Up (swap with DOWN_US if inverted) */
-#define SERVO_360_DOWN_US       1350    /* Spin Down */
+#define SERVO_360_UP_US         1350    /* Spin Up (swap with DOWN_US if inverted) */
+#define SERVO_360_DOWN_US       1650    /* Spin Down */
 
 static QueueHandle_t     s_rx_queue    = NULL;
 static SemaphoreHandle_t s_cmd_mutex   = NULL;
@@ -201,69 +202,225 @@ static void vTaskReceiver(void *pvParameters) {
 }
 
 /* Task 2 (Core 1): Drives 180-deg (Left/Right) and 360-deg (Up/Down) servos at 50 Hz */
+
 static void vTaskServoControl(void *pvParameters) {
     (void)pvParameters;
-    const TickType_t xPeriod = pdMS_TO_TICKS(20); /* 50 Hz (20 ms) */
 
-    float    current_angle_180 = 90.0f;
-    float    last_angle_180    = -1.0f;
-    uint32_t target_pulse_360  = SERVO_360_STOP_US;
-    uint32_t last_pulse_360    = 0;
+    const TickType_t xPeriod = pdMS_TO_TICKS(20); /* 50 Hz */
 
-    uint8_t  mask    = 0;
+    /* 180-degree servo */
+    float current_angle_180 = 90.0f;
+    float last_angle_180 = -1.0f;
+
+    /* 360-degree servo */
+    uint32_t target_pulse_360 = SERVO_360_STOP_US;
+    uint32_t last_pulse_360 = 0;
+
+    uint8_t mask = 0;
     uint32_t log_div = 0;
 
+    /* Automatic back-off distance */
+    const float BACKOFF_DEG = 2.0f;
+
+    /* Directional lock flags */
+    bool left_locked = false;
+    bool right_locked = false;
+
+    /* Previous limit states for edge detection */
+    bool prev_left_limit = false;
+    bool prev_right_limit = false;
+
     for (;;) {
-        if (xSemaphoreTake(s_cmd_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+
+        /* ==========================================
+         * 1. Read controller commands
+         * ========================================== */
+
+        if (xSemaphoreTake(
+                s_cmd_mutex,
+                pdMS_TO_TICKS(5)) == pdTRUE) {
+
             mask = s_active_mask;
             xSemaphoreGive(s_cmd_mutex);
         }
 
-        /* Limit state is protected internally by limit_switches.c. */
+        /* Read limit-switch states */
         uint8_t limits = limits_get_mask();
 
-        /* 1. Left / Right -> 180-deg MG90S (if both pressed, hold position safely) */
-        bool left  = (mask & BTN_LEFT_MASK)  != 0;
-        bool right = (mask & BTN_RIGHT_MASK) != 0;
+        bool left_limit =
+            (limits & LIMIT_LEFT) != 0;
 
-        if (left && !right && !(limits & LIMIT_LEFT)) {
+        bool right_limit =
+            (limits & LIMIT_RIGHT) != 0;
 
-            if (current_angle_180 > 0.0f) {
-                current_angle_180 -= SERVO_180_STEP_DEG;
+        /* Read controller buttons */
+        bool left =
+            (mask & BTN_LEFT_MASK) != 0;
 
-                if (current_angle_180 < 0.0f)
-                    current_angle_180 = 0.0f;
+        bool right =
+            (mask & BTN_RIGHT_MASK) != 0;
+
+        /* ==========================================
+         * 2. Reset directional locks
+         * ========================================== */
+
+        /*
+         * Unlock only when:
+         * - Corresponding button is released
+         * - Corresponding limit switch is released
+         */
+
+        if (!left && !left_limit) {
+            left_locked = false;
+        }
+
+        if (!right && !right_limit) {
+            right_locked = false;
+        }
+
+        /* ==========================================
+         * 3. RIGHT limit detection and back-off
+         * ========================================== */
+
+        if (right_limit &&
+            !prev_right_limit &&
+            right && !left) {
+
+            /* Move target 2 degrees toward LEFT */
+            current_angle_180 -= BACKOFF_DEG;
+
+            if (current_angle_180 < 0.0f) {
+                current_angle_180 = 0.0f;
             }
 
-        } else if (right && !left && !(limits & LIMIT_RIGHT)) {
+            right_locked = true;
+
+            ESP_LOGW(
+                TAG,
+                "RIGHT LIMIT HIT! "
+                "Backing off LEFT by %.1f deg. "
+                "New target = %.1f deg",
+                BACKOFF_DEG,
+                current_angle_180
+            );
+        }
+
+        /* ==========================================
+         * 4. LEFT limit detection and back-off
+         * ========================================== */
+
+        if (left_limit &&
+            !prev_left_limit &&
+            left && !right) {
+
+            /* Move target 2 degrees toward RIGHT */
+            current_angle_180 += BACKOFF_DEG;
+
+            if (current_angle_180 > 180.0f) {
+                current_angle_180 = 180.0f;
+            }
+
+            left_locked = true;
+
+            ESP_LOGW(
+                TAG,
+                "LEFT LIMIT HIT! "
+                "Backing off RIGHT by %.1f deg. "
+                "New target = %.1f deg",
+                BACKOFF_DEG,
+                current_angle_180
+            );
+        }
+
+        /* Lock movement while a limit is active */
+        if (right_limit) {
+            right_locked = true;
+        }
+
+        if (left_limit) {
+            left_locked = true;
+        }
+
+        /* Save previous limit states */
+        prev_right_limit = right_limit;
+        prev_left_limit = left_limit;
+
+        /* ==========================================
+         * 5. LEFT / RIGHT movement control
+         * ========================================== */
+
+        bool block_left =
+            left_limit || left_locked;
+
+        bool block_right =
+            right_limit || right_locked;
+
+        if (left && !right && !block_left) {
+
+            if (current_angle_180 > 0.0f) {
+
+                current_angle_180 -= SERVO_180_STEP_DEG;
+
+                if (current_angle_180 < 0.0f) {
+                    current_angle_180 = 0.0f;
+                }
+            }
+
+        } else if (right && !left && !block_right) {
 
             if (current_angle_180 < 180.0f) {
+
                 current_angle_180 += SERVO_180_STEP_DEG;
 
-                if (current_angle_180 > 180.0f)
+                if (current_angle_180 > 180.0f) {
                     current_angle_180 = 180.0f;
+                }
             }
         }
 
-        /* Apply updated 180-degree position to servo channel 0. */
+        /* ==========================================
+         * 6. Update 180-degree servo PWM
+         * ========================================== */
+
         if (current_angle_180 != last_angle_180) {
-            ESP_ERROR_CHECK(ledc_set_duty(
-                LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0,
-                pulse_us_to_duty(angle_to_pulse_us(current_angle_180))));
-            ESP_ERROR_CHECK(ledc_update_duty(
-                LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
+
+            ESP_ERROR_CHECK(
+                ledc_set_duty(
+                    LEDC_LOW_SPEED_MODE,
+                    LEDC_CHANNEL_0,
+                    pulse_us_to_duty(
+                        angle_to_pulse_us(current_angle_180)
+                    )
+                )
+            );
+
+            ESP_ERROR_CHECK(
+                ledc_update_duty(
+                    LEDC_LOW_SPEED_MODE,
+                    LEDC_CHANNEL_0
+                )
+            );
+
             last_angle_180 = current_angle_180;
         }
 
-        /* 2. Up / Down -> 360-deg MG90S (if both pressed, stop safely) */
-        bool up   = (mask & BTN_UP_MASK)   != 0;
-        bool down = (mask & BTN_DOWN_MASK) != 0;
+        /* ==========================================
+         * 7. UP / DOWN servo control
+         * ========================================== */
 
-        if (up && !down && !(limits & LIMIT_UP)) {
+        bool up =
+            (mask & BTN_UP_MASK) != 0;
+
+        bool down =
+            (mask & BTN_DOWN_MASK) != 0;
+
+        if (up && !down &&
+            !(limits & LIMIT_UP)) {
 
             target_pulse_360 = SERVO_360_UP_US;
 
-        } else if (down && !up && !(limits & LIMIT_DOWN)) {
+        } else if (down && !up &&
+                   !(limits & LIMIT_DOWN)) {
 
             target_pulse_360 = SERVO_360_DOWN_US;
 
@@ -271,21 +428,116 @@ static void vTaskServoControl(void *pvParameters) {
 
             target_pulse_360 = SERVO_360_STOP_US;
         }
+
+
+        /* Update 360-degree servo PWM */
+
         if (target_pulse_360 != last_pulse_360) {
-            ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1,
-                          pulse_us_to_duty((float)target_pulse_360));
-            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
-            last_pulse_360 = target_pulse_360;
+
+            esp_err_t set_result = ledc_set_duty(
+                LEDC_LOW_SPEED_MODE,
+                LEDC_CHANNEL_1,
+                pulse_us_to_duty((float)target_pulse_360)
+            );
+
+            esp_err_t update_result = ESP_FAIL;
+
+            if (set_result == ESP_OK) {
+                update_result = ledc_update_duty(
+                    LEDC_LOW_SPEED_MODE,
+                    LEDC_CHANNEL_1
+                );
+            }
+
+            ESP_LOGW(
+                TAG,
+                "PWM UPDATE | requested=%lu us | set=%s | update=%s",
+                (unsigned long)target_pulse_360,
+                esp_err_to_name(set_result),
+                esp_err_to_name(update_result)
+            );
+
+            if (set_result == ESP_OK &&
+                update_result == ESP_OK) {
+
+                last_pulse_360 = target_pulse_360;
+            }
         }
 
+        /* Read back the configured LEDC duty */
+        uint32_t actual_duty = ledc_get_duty(
+            LEDC_LOW_SPEED_MODE,
+            LEDC_CHANNEL_1
+        );
+
         if (++log_div % 25 == 0) {
-            ESP_LOGI(TAG, "Mask:0x%02X | 180-MG90S: %.1f deg | 360-MG90S: %lu us",
-                     mask, current_angle_180, (unsigned long)target_pulse_360);
+
+            ESP_LOGI(
+                TAG,
+                "LIFT PWM DEBUG | "
+                "UP:%d DOWN:%d | "
+                "TOP:%d BOTTOM:%d | "
+                "Requested:%lu us | "
+                "LEDC duty:%lu | "
+                "Expected duty:%lu",
+
+                !!(mask & BTN_UP_MASK),
+                !!(mask & BTN_DOWN_MASK),
+                !!(limits & LIMIT_UP),
+                !!(limits & LIMIT_DOWN),
+                (unsigned long)target_pulse_360,
+                (unsigned long)actual_duty,
+                (unsigned long)pulse_us_to_duty(
+                    (float)target_pulse_360
+                )
+            );
         }
+
+
+
+
+
+
+        /* ==========================================
+         * 8. Debug logging
+         * ========================================== */
+
+
+        if (++log_div % 25 == 0) {
+
+            int raw_top = gpio_get_level(GPIO_NUM_25);
+            int raw_bottom = gpio_get_level(GPIO_NUM_26);
+
+            ESP_LOGI(
+                TAG,
+                "LIFT DEBUG | "
+                "UP:%d DOWN:%d | "
+                "TOP_LIMIT:%d BOTTOM_LIMIT:%d | "
+                "RAW_TOP:%d RAW_BOTTOM:%d | "
+                "PWM:%lu us",
+
+                !!(mask & BTN_UP_MASK),
+                !!(mask & BTN_DOWN_MASK),
+
+                !!(limits & LIMIT_UP),
+                !!(limits & LIMIT_DOWN),
+
+                raw_top,
+                raw_bottom,
+
+                (unsigned long)target_pulse_360
+            );
+        }
+
+
+        /* ==========================================
+         * 9. FreeRTOS delay
+         * ========================================== */
 
         vTaskDelay(xPeriod);
     }
 }
+
 
 #endif /* BUILD_NODE_B */
 
