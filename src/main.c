@@ -21,8 +21,8 @@
 /* ============================================================================
  * BUILD SELECT - uncomment EXACTLY ONE, then upload to that board
  * ============================================================================ */
-// #define BUILD_NODE_A        /* Handheld controller: joystick + buttons -> ESP-NOW */
-#define BUILD_NODE_B           /* Crane: ESP-NOW -> servos + L298N drive motors      */
+#define BUILD_NODE_A           /* Handheld controller: joystick + buttons -> ESP-NOW */
+// #define BUILD_NODE_B           /* Crane: ESP-NOW -> servos + L298N drive motors      */
 // #define BUILD_DRIVE_TEST    /* Motors only, no ESP-NOW (wiring/direction check)   */
 
 #if (defined(BUILD_NODE_A) + defined(BUILD_NODE_B) + defined(BUILD_DRIVE_TEST)) != 1
@@ -43,7 +43,13 @@ static const uint8_t s_peer_mac[6] = NODE_B_MAC_ADDR;
 #define PIN_BTN_DOWN    GPIO_NUM_14   /* Active-low: 360-MG90S Down  */
 #define PIN_BTN_LEFT    GPIO_NUM_27   /* Active-low: 180-MG90S Left  */
 #define PIN_BTN_RIGHT   GPIO_NUM_26   /* Active-low: 180-MG90S Right */
-#define PIN_JOY_SW      GPIO_NUM_33   /* Active-low: joystick press = E-STOP toggle */
+/* Controller PCB (ESP32_Controller rev 1) */
+#define PIN_ESTOP_BTN   GPIO_NUM_25   /* Active-low: dedicated E-STOP button (SW_Estop1) */
+#define PIN_JOY_SW      GPIO_NUM_32   /* Active-low: joystick press (logged only, no action) */
+#define PIN_ESTOP_LED   GPIO_NUM_23   /* Red E-STOP LED (D1 via 330 R): on = E-STOP       */
+#define PIN_SPARE_1     GPIO_NUM_33   /* Active-low: spare button SW5 (not used yet)     */
+#define PIN_SPARE_2     GPIO_NUM_18   /* Active-low: spare button SW7 (not used yet)     */
+#define PIN_SPARE_3     GPIO_NUM_19   /* Active-low: spare button SW8 (not used yet)     */
 #define ESTOP_DEBOUNCE_SAMPLES 2      /* 2 x 50 ms stable reads = 100 ms debounce */
 
 /* Analog joystick module (VCC -> 3.3V, GND -> GND). Must be ADC1 pins:
@@ -145,13 +151,54 @@ static void init_buttons(void) {
                         (1ULL << PIN_BTN_DOWN) |
                         (1ULL << PIN_BTN_LEFT) |
                         (1ULL << PIN_BTN_RIGHT) |
-                        (1ULL << PIN_JOY_SW),
+                        (1ULL << PIN_JOY_SW) |
+                        (1ULL << PIN_ESTOP_BTN) |
+                        (1ULL << PIN_SPARE_1) |
+                        (1ULL << PIN_SPARE_2) |
+                        (1ULL << PIN_SPARE_3),
         .mode         = GPIO_MODE_INPUT,
         .pull_up_en   = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type    = GPIO_INTR_DISABLE
     };
     ESP_ERROR_CHECK(gpio_config(&btn_cfg));
+
+    gpio_config_t led_cfg = {
+        .pin_bit_mask = (1ULL << PIN_ESTOP_LED),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE
+    };
+    ESP_ERROR_CHECK(gpio_config(&led_cfg));
+    gpio_set_level(PIN_ESTOP_LED, 0);
+}
+
+/* Bitmap of every PCB input that is currently pressed, for the bring-up log */
+static uint16_t read_all_inputs(void) {
+    static const gpio_num_t pins[] = {
+        PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_LEFT, PIN_BTN_RIGHT,
+        PIN_ESTOP_BTN, PIN_JOY_SW, PIN_SPARE_1, PIN_SPARE_2, PIN_SPARE_3
+    };
+    uint16_t bits = 0;
+    for (int i = 0; i < (int)(sizeof(pins) / sizeof(pins[0])); i++) {
+        if (gpio_get_level(pins[i]) == 0) bits |= (1u << i);
+    }
+    return bits;
+}
+
+static void log_input_changes(uint16_t now, uint16_t before) {
+    static const char *names[] = {
+        "UP (GPIO13)", "DOWN (GPIO14)", "LEFT (GPIO27)", "RIGHT (GPIO26)",
+        "E-STOP btn (GPIO25)", "JOY press (GPIO32)",
+        "SPARE SW5 (GPIO33)", "SPARE SW7 (GPIO18)", "SPARE SW8 (GPIO19)"
+    };
+    uint16_t changed = now ^ before;
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        if (changed & (1u << i)) {
+            ESP_LOGI(TAG, "PCB input %-20s %s", names[i], (now & (1u << i)) ? "PRESSED" : "released");
+        }
+    }
 }
 
 static void vTaskControllerTx(void *pvParameters) {
@@ -166,22 +213,31 @@ static void vTaskControllerTx(void *pvParameters) {
     int     sw_stable = 1;
     int     sw_count  = 0;
     bool    led_blink = false;
+    uint16_t inputs_prev = 0;
 
-    ESP_LOGI(TAG, "E-STOP: press the joystick (GPIO %d) to stop everything, press again to resume",
-             PIN_JOY_SW);
+    ESP_LOGI(TAG, "E-STOP: press the PCB E-STOP button (GPIO %d) to stop everything, press again to resume",
+             PIN_ESTOP_BTN);
     ESP_LOGI(TAG, "TX running @ 20 Hz | trim applied on %s (L:%d%% R:%d%%)",
              DRIVE_TRIM_ON_CONTROLLER ? "CONTROLLER" : "CRANE",
              DRIVE_TRIM_LEFT_PCT, DRIVE_TRIM_RIGHT_PCT);
 
     for (;;) {
-        /* 0. E-STOP toggle: debounced press of the joystick button */
-        int sw_now = gpio_get_level(PIN_JOY_SW);
+        /* PCB bring-up: log every button press / release */
+        uint16_t inputs_now = read_all_inputs();
+        if (inputs_now != inputs_prev) {
+            log_input_changes(inputs_now, inputs_prev);
+            inputs_prev = inputs_now;
+        }
+
+        /* 0. E-STOP toggle: debounced press of the PCB E-STOP button */
+        int sw_now = gpio_get_level(PIN_ESTOP_BTN);
         if (sw_now != sw_stable) {
             if (++sw_count >= ESTOP_DEBOUNCE_SAMPLES) {
                 sw_stable = sw_now;
                 sw_count  = 0;
                 if (sw_stable == 0) {               /* new press (not release) */
                     s_estop = !s_estop;
+                    gpio_set_level(PIN_ESTOP_LED, s_estop ? 1 : 0);   /* red LED on PCB */
                     if (s_estop) {
                         ESP_LOGW(TAG, "!!!!! E-STOP ACTIVATED - all motors & servos stopped (press again to resume) !!!!!");
                     } else {

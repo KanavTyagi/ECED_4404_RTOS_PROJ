@@ -35,7 +35,7 @@ Wiring reference for both ESP32 DevKit boards. Pin numbers match the firmware:
 | **GND** | **GND** | Ground |
 | **VRx** | **GPIO 34** (ADC1_CH6) | Left / right → `LEFT` / `RIGHT` |
 | **VRy** | **GPIO 35** (ADC1_CH7) | Up / down → `FORWARD` / `REVERSE` |
-| **SW** | **GPIO 33** | Press = **E-STOP toggle** (internal pull-up, active-low) |
+| **SW** | **GPIO 32** | Press is read and logged only (internal pull-up, active-low) |
 
 - The joystick must be on **ADC1** pins (GPIO 32–39). ADC2 cannot be read while
   Wi-Fi / ESP-NOW is running.
@@ -52,6 +52,17 @@ Each button goes between the GPIO and **GND** (internal pull-ups, active-low —
 | **DOWN** | **GPIO 14** | 360° lift servo — lower |
 | **LEFT** | **GPIO 27** | 180° swing servo — rotate left |
 | **RIGHT** | **GPIO 26** | 180° swing servo — rotate right |
+
+### Controller PCB extras
+
+| ESP32 pin | Function |
+|---|---|
+| **GPIO 25** | Dedicated **E-STOP button** (active-low, press to toggle E-STOP) |
+| **GPIO 23** | Red **E-STOP LED** (D1 via 330 Ω) — on while E-STOP is active |
+| **GPIO 33 / 18 / 19** | Spare buttons SW5 / SW7 / SW8 (read and logged, not used yet) |
+
+> PCB rev 1: bridge **C3** with a wire. It sits in series with the E-STOP button,
+> so with a capacitor fitted the button only works once.
 
 ### Other
 
@@ -162,16 +173,16 @@ interrupt-driven with 10 ms debounce — see `src/limit_switches.c`).
 | 14 | DOWN button | — |
 | 16 | — | L298N IN3 |
 | 17 | — | L298N IN4 |
-| 18 | — | 180° swing servo |
-| 19 | — | 360° lift servo |
+| 18 | Spare SW7 | 180° swing servo |
+| 19 | Spare SW8 | 360° lift servo |
 | 21 | — | L298N ENA |
 | 22 | — | L298N IN1 |
-| 23 | — | L298N IN2 |
-| 25 | — | Limit switch — lift TOP |
+| 23 | E-STOP LED | L298N IN2 |
+| 25 | E-STOP button | Limit switch — lift TOP |
 | 26 | RIGHT button | Limit switch — lift BOTTOM |
 | 27 | LEFT button | — |
-| 32 | — | Limit switch — swing LEFT |
-| 33 | Joystick SW (E-STOP) | Limit switch — swing RIGHT |
+| 32 | Joystick SW | Limit switch — swing LEFT |
+| 33 | Spare SW5 | Limit switch — swing RIGHT |
 | 34 | Joystick VRx | — |
 | 35 | Joystick VRy | — |
 
